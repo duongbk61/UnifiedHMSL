@@ -1,0 +1,7 @@
+torch>=1.13,<1.14
+torch_geometric==2.4.0
+numpy<2
+pandas
+scikit-learn
+tqdm
+matplotlib

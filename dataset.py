@@ -1,297 +1,143 @@
-from typing import Callable, Optional
-import pandas as pd
-import torch.nn.functional as F
 import os.path as osp
-import torch
+from typing import Callable, Optional
+
 import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
 from sklearn.model_selection import train_test_split
-from torch_geometric.io import read_txt_array
-from torch_geometric.data import (InMemoryDataset, HeteroData)
-from utils import get_parser, seed_everything
+from torch_geometric.data import HeteroData, InMemoryDataset
+
+BASE_DIR = osp.dirname(osp.realpath(__file__))
+RAW_DIR = osp.join(BASE_DIR, 'dataset')
+EDGE_FILES = [
+    (('CA', 'call', 'CA'), 'call_ca_ca.csv'),
+    (('EOA', 'call', 'CA'), 'call_eoa_ca.csv'),
+    (('EOA', 'trans', 'CA'), 'trans_eoa_ca.csv'),
+    (('CA', 'trans', 'CA'), 'trans_ca_ca.csv'),
+    (('CA', 'trans', 'EOA'), 'trans_ca_eoa.csv'),
+    (('EOA', 'trans', 'EOA'), 'trans_eoa_eoa.csv'),
+]
 
 
-class Ponzi(InMemoryDataset):
-    def __init__(self, root: str, transform: Optional[Callable] = None,
+def drop_inactive(df):
+    inactive = (df['N_inv_c'] == 0) & (df['N_return_c'] == 0) & (df['N_inv_t'] == 0) & (df['N_return_t'] == 0)
+    return df.drop(df[inactive].index)
+
+
+def load_edges(path, maps):
+    edge_index, edge_attr = {}, {}
+    for edge_type, file_name in EDGE_FILES:
+        src_map, dst_map = maps[edge_type[0]], maps[edge_type[2]]
+        df = pd.read_csv(osp.join(path, 'edge', file_name))
+        df = df[df[':START_ID'].isin(list(src_map)) & df[':END_ID'].isin(list(dst_map))].copy()
+        df[':START_ID'] = df[':START_ID'].map(src_map)
+        df[':END_ID'] = df[':END_ID'].map(dst_map)
+        values = torch.tensor(df.values.astype(np.float64))
+        edge_index[edge_type] = values[:, :2].to(torch.long).t().contiguous()
+        edge_attr[edge_type] = values[:, 2:].to(torch.float)
+    return edge_index, edge_attr
+
+
+def stratified_split(num_labeled, y, seed):
+    index = np.arange(num_labeled)
+    train_index, test_index = train_test_split(index, test_size=0.2, random_state=seed, stratify=y)
+    train_index, val_index = train_test_split(train_index, test_size=0.25, random_state=seed, stratify=y[train_index])
+    return train_index, val_index, test_index
+
+
+def index_to_mask(index, size):
+    mask = torch.zeros((size,), dtype=torch.bool)
+    mask[index] = True
+    return mask
+
+
+def build_graph(x_dict, edge_index, edge_attr, target, y, splits):
+    data = HeteroData()
+    for node_type, x in x_dict.items():
+        data[node_type].x = x
+    data[target].y = F.pad(y, pad=(0, x_dict[target].shape[0] - y.shape[0]), mode='constant', value=2)
+    for edge_type, _ in EDGE_FILES:
+        data[edge_type].edge_index = edge_index[edge_type]
+        data[edge_type].edge_attr = edge_attr[edge_type]
+    size = x_dict[target].shape[0]
+    for name, index in zip(('train', 'val', 'test'), splits):
+        data[target][f'{name}_mask'] = index_to_mask(index, size)
+    return data
+
+
+class HEIGDataset(InMemoryDataset):
+    def __init__(self, root: str, split_seed: int = 14, transform: Optional[Callable] = None,
                  pre_transform: Optional[Callable] = None):
+        self.split_seed = split_seed
         super().__init__(root, transform, pre_transform)
-        self.data, self.slices = torch.load(self.processed_paths[0])
+        self.data, self.slices = torch.load(self.processed_paths[0], weights_only=False)
 
     @property
     def processed_file_names(self) -> str:
-        return 'data.pt'
+        return f'data_split{self.split_seed}.pt'
 
-    def read_file(self, folder, name):
-        try:
-            path = osp.join(folder, f'{name}.txt')
-            return read_txt_array(path, sep=',', dtype=torch.long)
-        except:
-            path = osp.join(folder, f'{name}.txt')
-            return read_txt_array(path, sep=',', dtype=torch.float)
-
-    def index_to_mask(self, index, size):
-        mask = torch.zeros((size,), dtype=torch.bool)
-        mask[index] = 1
-        return mask
-
-    def process(self):
-        args = get_parser()
-        seed_everything(args.seed)
-        path = f'./dataset/Ponzi_unbalance/'
-
-        CA_x_l = pd.read_csv(path + 'CA_labeled.csv')
-        CA_x_l = CA_x_l.drop(
-            CA_x_l[
-                (CA_x_l['N_inv_c'] == 0) &
-                (CA_x_l['N_return_c'] == 0) &
-                (CA_x_l['N_inv_t'] == 0) &
-                (CA_x_l['N_return_t'] == 0)
-                ].index
-        )
-        CA_x_ul = pd.read_csv(path + 'CA_unlabeled.csv')
-        CA = pd.concat([CA_x_l, CA_x_ul])
-        CA_x = torch.tensor(CA.iloc[:, 1:].values).to(torch.float)
-
-        EOA = pd.read_csv(path + 'EOA.csv')
-        EOA = EOA['name'].tolist()
-        EOA_x = pd.read_csv('./dataset/node_hete_EOA.csv')
-        EOA = EOA_x[EOA_x['Address'].isin(EOA)]
-        EOA_x = torch.tensor(EOA.iloc[:, 1:].values).to(torch.float)
-
-        node_dist_eoa = {name: index for index, name in enumerate(EOA['Address'])}
-        node_dist_ca = {name: index for index, name in enumerate(CA['Address'])}
-
-        CA_ls = CA['Address'].tolist()
-        EOA_ls = EOA['Address'].tolist()
-
-        ca_call_ca = pd.read_csv(path + 'edge/' + 'call_ca_ca.csv')
-        ca_call_ca = ca_call_ca[ca_call_ca[':START_ID'].isin(CA_ls) & ca_call_ca[':END_ID'].isin(CA_ls)]
-        ca_call_ca[':START_ID'] = ca_call_ca[':START_ID'].map(node_dist_ca)
-        ca_call_ca[':END_ID'] = ca_call_ca[':END_ID'].map(node_dist_ca)
-        ca_call_ca_tensor = torch.tensor(ca_call_ca.values)
-        ca_call_ca = ca_call_ca_tensor[:, :2].to(torch.long).t()
-
-        ca_call_ca_attr = ca_call_ca_tensor[:, 2:].to(torch.float)
-        eoa_call_ca = pd.read_csv(path + 'edge/' + 'call_eoa_ca.csv')
-        eoa_call_ca = eoa_call_ca[eoa_call_ca[':START_ID'].isin(EOA_ls) & eoa_call_ca[':END_ID'].isin(CA_ls)]
-        eoa_call_ca[':START_ID'] = eoa_call_ca[':START_ID'].map(node_dist_eoa)
-        eoa_call_ca[':END_ID'] = eoa_call_ca[':END_ID'].map(node_dist_ca)
-        eoa_call_ca_tensor = torch.tensor(eoa_call_ca.values)
-        eoa_call_ca = eoa_call_ca_tensor[:, :2].to(torch.long).t()
-        eoa_call_ca_attr = eoa_call_ca_tensor[:, 2:].to(torch.float)
-
-        eoa_trans_ca = pd.read_csv(path + 'edge/' + 'trans_eoa_ca.csv')
-        eoa_trans_ca = eoa_trans_ca[eoa_trans_ca[':START_ID'].isin(EOA_ls) & eoa_trans_ca[':END_ID'].isin(CA_ls)]
-        eoa_trans_ca[':START_ID'] = eoa_trans_ca[':START_ID'].map(node_dist_eoa)
-        eoa_trans_ca[':END_ID'] = eoa_trans_ca[':END_ID'].map(node_dist_ca)
-        eoa_trans_ca_tensor = torch.tensor(eoa_trans_ca.values)
-        eoa_trans_ca = eoa_trans_ca_tensor[:, :2].to(torch.long).t()
-        eoa_trans_ca_attr = eoa_trans_ca_tensor[:, 2:].to(torch.float)
-
-        eoa_trans_eoa = pd.read_csv(path + 'edge/' + 'trans_eoa_eoa.csv')
-        eoa_trans_eoa = eoa_trans_eoa[
-            eoa_trans_eoa[':START_ID'].isin(EOA_ls) & eoa_trans_eoa[':END_ID'].isin(EOA_ls)]
-        eoa_trans_eoa[':START_ID'] = eoa_trans_eoa[':START_ID'].map(node_dist_eoa)
-        eoa_trans_eoa[':END_ID'] = eoa_trans_eoa[':END_ID'].map(node_dist_eoa)
-        eoa_trans_eoa_tensor = torch.tensor(eoa_trans_eoa.values)
-        eoa_trans_eoa = eoa_trans_eoa_tensor[:, :2].to(torch.long).t()
-        eoa_trans_eoa_attr = eoa_trans_eoa_tensor[:, 2:].to(torch.float)
-
-        ca_trans_eoa = pd.read_csv(path + 'edge/' + 'trans_ca_eoa.csv')
-        ca_trans_eoa = ca_trans_eoa[ca_trans_eoa[':START_ID'].isin(CA_ls) & ca_trans_eoa[':END_ID'].isin(EOA_ls)]
-        ca_trans_eoa[':START_ID'] = ca_trans_eoa[':START_ID'].map(node_dist_ca)
-        ca_trans_eoa[':END_ID'] = ca_trans_eoa[':END_ID'].map(node_dist_eoa)
-        ca_trans_eoa_tensor = torch.tensor(ca_trans_eoa.values)
-        ca_trans_eoa = ca_trans_eoa_tensor[:, :2].to(torch.long).t()
-        ca_trans_eoa_attr = ca_trans_eoa_tensor[:, 2:].to(torch.float)
-
-        ca_trans_ca = pd.read_csv(path + 'edge/' + 'trans_ca_ca.csv')
-        ca_trans_ca = ca_trans_ca[ca_trans_ca[':START_ID'].isin(CA_ls) & ca_trans_ca[':END_ID'].isin(CA_ls)]
-        ca_trans_ca[':START_ID'] = ca_trans_ca[':START_ID'].map(node_dist_ca)
-        ca_trans_ca[':END_ID'] = ca_trans_ca[':END_ID'].map(node_dist_ca)
-        ca_trans_ca_tensor = torch.tensor(ca_trans_ca.values)
-        ca_trans_ca = ca_trans_ca_tensor[:, :2].to(torch.long).t()
-        ca_trans_ca_attr = ca_trans_ca_tensor[:, 2:].to(torch.float)
-
-        CA_y = torch.tensor([1] * 191 + [0] * 1151)
-        m = np.array(list(range(0, 1342)))
-        train_index, test_index = train_test_split(m, test_size=0.2, random_state=args.seed, stratify=CA_y)
-        train_index, val_index = train_test_split(train_index, test_size=0.25, random_state=args.seed,
-                                                  stratify=CA_y[train_index])
-
-        data = HeteroData()
-        CA_y = F.pad(CA_y, pad=(0, CA_x.shape[0] - CA_y.shape[0]), mode='constant', value=2)
-        data['CA'].x = CA_x
-        data['EOA'].x = EOA_x
-        data['CA'].y = CA_y
-
-        data['CA', 'call', 'CA'].edge_index = ca_call_ca
-        data['EOA', 'call', 'CA'].edge_index = eoa_call_ca
-        data['EOA', 'trans', 'CA'].edge_index = eoa_trans_ca
-        data['CA', 'trans', 'CA'].edge_index = ca_trans_ca
-        data['CA', 'trans', 'EOA'].edge_index = ca_trans_eoa
-        data['EOA', 'trans', 'EOA'].edge_index = eoa_trans_eoa
-
-        data['CA', 'call', 'CA'].edge_attr = ca_call_ca_attr
-        data['EOA', 'call', 'CA'].edge_attr = eoa_call_ca_attr
-        data['EOA', 'trans', 'CA'].edge_attr = eoa_trans_ca_attr
-        data['CA', 'trans', 'CA'].edge_attr = ca_trans_ca_attr
-        data['CA', 'trans', 'EOA'].edge_attr = ca_trans_eoa_attr
-        data['EOA', 'trans', 'EOA'].edge_attr = eoa_trans_eoa_attr
-
-        train_mask = self.index_to_mask(train_index, size=data['CA'].y.size(0))
-        val_mask = self.index_to_mask(val_index, size=data['CA'].y.size(0))
-        test_mask = self.index_to_mask(test_index, size=data['CA'].y.size(0))
-
-        data["CA"].train_mask = train_mask
-        data["CA"].val_mask = val_mask
-        data["CA"].test_mask = test_mask
+    def save_graph(self, data):
         if self.pre_transform is not None:
             data = self.pre_transform(data)
-
         torch.save(self.collate([data]), self.processed_paths[0])
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}()'
 
 
-class Phish(InMemoryDataset):
-    def __init__(self, root: str, transform: Optional[Callable] = None,
-                 pre_transform: Optional[Callable] = None):
-        super().__init__(root, transform, pre_transform)
-        self.data, self.slices = torch.load(self.processed_paths[0])
-
-    @property
-    def processed_file_names(self) -> str:
-        return 'data.pt'
-
-    def read_file(self, folder, name):
-        try:
-            path = osp.join(folder, f'{name}.txt')
-            return read_txt_array(path, sep=',', dtype=torch.long)
-        except:
-            path = osp.join(folder, f'{name}.txt')
-            return read_txt_array(path, sep=',', dtype=torch.float)
-
-    def index_to_mask(self, index, size):
-        mask = torch.zeros((size,), dtype=torch.bool)
-        mask[index] = 1
-        return mask
-
+class Ponzi(HEIGDataset):
     def process(self):
-        args = get_parser()
-        seed_everything(args.seed)
-        path = f'./dataset/Phish_unbalance/'
-        CA = pd.read_csv(path + 'CA.csv')
-        CA_x = torch.tensor(CA.iloc[:, 1:].values).to(torch.float)
-        EOA_labeled = pd.read_csv(path + 'EOA_labeled.csv')
-        EOA_unlabeled = pd.read_csv(path + 'EOA_unlabeled.csv')
-        EOA_labeled_ls = EOA_labeled['name'].tolist()
-        EOA_unlabeled_ls = EOA_unlabeled['name'].tolist()
-        EOA_x = pd.read_csv('./dataset/node_hete_EOA.csv')
-        EOA_x_phish = EOA_x[EOA_x['Address'].isin(EOA_labeled_ls[:1207])].drop_duplicates()
-        EOA_x_unphish = EOA_x[EOA_x['Address'].isin(EOA_labeled_ls[1207:])]
-        EOA_x_unlabeled = EOA_x[EOA_x['Address'].isin(EOA_unlabeled_ls)]
-        EOA = pd.concat([EOA_x_phish, EOA_x_unphish], axis=0)
-        EOA = EOA.drop(
-            EOA[
-                (EOA['N_inv_c'] == 0) &
-                (EOA['N_return_c'] == 0) &
-                (EOA['N_inv_t'] == 0) &
-                (EOA['N_return_t'] == 0)
-                ].index
-        )  # delete one phish account without features
-        EOA = pd.concat([EOA, EOA_x_unlabeled], axis=0)
-        EOA_x = torch.tensor(EOA.iloc[:, 1:].values).to(torch.float)
-        CA_ls = CA['Address'].tolist()
-        EOA_ls = EOA['Address'].tolist()
-        node_dist_eoa = {name: index for index, name in enumerate(EOA['Address'])}
-        node_dist_ca = {name: index for index, name in enumerate(CA['Address'])}
+        path = osp.join(RAW_DIR, 'Ponzi_unbalance')
+        ca_labeled = drop_inactive(pd.read_csv(osp.join(path, 'CA_labeled.csv')))
+        ca = pd.concat([ca_labeled, pd.read_csv(osp.join(path, 'CA_unlabeled.csv'))])
+        ca_x = torch.tensor(ca.iloc[:, 1:].values).to(torch.float)
 
-        ca_call_ca = pd.read_csv(path + 'edge/' + 'call_ca_ca.csv')
-        ca_call_ca = ca_call_ca[ca_call_ca[':START_ID'].isin(CA_ls) & ca_call_ca[':END_ID'].isin(CA_ls)]
-        ca_call_ca[':START_ID'] = ca_call_ca[':START_ID'].map(node_dist_ca)
-        ca_call_ca[':END_ID'] = ca_call_ca[':END_ID'].map(node_dist_ca)
-        ca_call_ca_tensor = torch.tensor(ca_call_ca.values)
-        ca_call_ca = ca_call_ca_tensor[:, :2].to(torch.long).t()
-        ca_call_ca_attr = ca_call_ca_tensor[:, 2:].to(torch.float)
+        eoa_names = pd.read_csv(osp.join(path, 'EOA.csv'))['name'].tolist()
+        eoa_all = pd.read_csv(osp.join(RAW_DIR, 'node_hete_EOA.csv'))
+        eoa = eoa_all[eoa_all['Address'].isin(eoa_names)]
+        eoa_x = torch.tensor(eoa.iloc[:, 1:].values).to(torch.float)
 
-        eoa_call_ca = pd.read_csv(path + 'edge/' + 'call_eoa_ca.csv')
-        eoa_call_ca = eoa_call_ca[eoa_call_ca[':START_ID'].isin(EOA_ls) & eoa_call_ca[':END_ID'].isin(CA_ls)]
-        eoa_call_ca[':START_ID'] = eoa_call_ca[':START_ID'].map(node_dist_eoa)
-        eoa_call_ca[':END_ID'] = eoa_call_ca[':END_ID'].map(node_dist_ca)
-        eoa_call_ca_tensor = torch.tensor(eoa_call_ca.values)
-        eoa_call_ca = eoa_call_ca_tensor[:, :2].to(torch.long).t()
-        eoa_call_ca_attr = eoa_call_ca_tensor[:, 2:].to(torch.float)
+        maps = {
+            'CA': {name: i for i, name in enumerate(ca['Address'])},
+            'EOA': {name: i for i, name in enumerate(eoa['Address'])},
+        }
+        edge_index, edge_attr = load_edges(path, maps)
 
-        eoa_trans_ca = pd.read_csv(path + 'edge/' + 'trans_eoa_ca.csv')
-        eoa_trans_ca = eoa_trans_ca[eoa_trans_ca[':START_ID'].isin(EOA_ls) & eoa_trans_ca[':END_ID'].isin(CA_ls)]
-        eoa_trans_ca[':START_ID'] = eoa_trans_ca[':START_ID'].map(node_dist_eoa)
-        eoa_trans_ca[':END_ID'] = eoa_trans_ca[':END_ID'].map(node_dist_ca)
-        eoa_trans_ca_tensor = torch.tensor(eoa_trans_ca.values)
-        eoa_trans_ca = eoa_trans_ca_tensor[:, :2].to(torch.long).t()
-        eoa_trans_ca_attr = eoa_trans_ca_tensor[:, 2:].to(torch.float)
+        y = torch.tensor([1] * 191 + [0] * 1151)
+        splits = stratified_split(1342, y, self.split_seed)
+        data = build_graph({'CA': ca_x, 'EOA': eoa_x}, edge_index, edge_attr, 'CA', y, splits)
+        self.save_graph(data)
 
-        eoa_trans_eoa = pd.read_csv(path + 'edge/' + 'trans_eoa_eoa.csv')
-        eoa_trans_eoa = eoa_trans_eoa[
-            eoa_trans_eoa[':START_ID'].isin(EOA_ls) & eoa_trans_eoa[':END_ID'].isin(EOA_ls)]
-        eoa_trans_eoa[':START_ID'] = eoa_trans_eoa[':START_ID'].map(node_dist_eoa)
-        eoa_trans_eoa[':END_ID'] = eoa_trans_eoa[':END_ID'].map(node_dist_eoa)
-        eoa_trans_eoa_tensor = torch.tensor(eoa_trans_eoa.values)
-        eoa_trans_eoa = eoa_trans_eoa_tensor[:, :2].to(torch.long).t()
-        eoa_trans_eoa_attr = eoa_trans_eoa_tensor[:, 2:].to(torch.float)
 
-        ca_trans_eoa = pd.read_csv(path + 'edge/' + 'trans_ca_eoa.csv')
-        ca_trans_eoa = ca_trans_eoa[ca_trans_eoa[':START_ID'].isin(CA_ls) & ca_trans_eoa[':END_ID'].isin(EOA_ls)]
-        ca_trans_eoa[':START_ID'] = ca_trans_eoa[':START_ID'].map(node_dist_ca)
-        ca_trans_eoa[':END_ID'] = ca_trans_eoa[':END_ID'].map(node_dist_eoa)
-        ca_trans_eoa_tensor = torch.tensor(ca_trans_eoa.values)
-        ca_trans_eoa = ca_trans_eoa_tensor[:, :2].to(torch.long).t()
-        ca_trans_eoa_attr = ca_trans_eoa_tensor[:, 2:].to(torch.float)
+class Phish(HEIGDataset):
+    def process(self):
+        path = osp.join(RAW_DIR, 'Phish_unbalance')
+        ca = pd.read_csv(osp.join(path, 'CA.csv'))
+        ca_x = torch.tensor(ca.iloc[:, 1:].values).to(torch.float)
 
-        ca_trans_ca = pd.read_csv(path + 'edge/' + 'trans_ca_ca.csv')
-        ca_trans_ca = ca_trans_ca[ca_trans_ca[':START_ID'].isin(CA_ls) & ca_trans_ca[':END_ID'].isin(CA_ls)]
-        ca_trans_ca[':START_ID'] = ca_trans_ca[':START_ID'].map(node_dist_ca)
-        ca_trans_ca[':END_ID'] = ca_trans_ca[':END_ID'].map(node_dist_ca)
-        ca_trans_ca_tensor = torch.tensor(ca_trans_ca.values)
-        ca_trans_ca = ca_trans_ca_tensor[:, :2].to(torch.long).t()
-        ca_trans_ca_attr = ca_trans_ca_tensor[:, 2:].to(torch.float)
+        labeled = pd.read_csv(osp.join(path, 'EOA_labeled.csv'))['name'].tolist()
+        unlabeled = pd.read_csv(osp.join(path, 'EOA_unlabeled.csv'))['name'].tolist()
+        eoa_all = pd.read_csv(osp.join(RAW_DIR, 'node_hete_EOA.csv'))
+        eoa_phish = eoa_all[eoa_all['Address'].isin(labeled[:1207])].drop_duplicates()
+        eoa_normal = eoa_all[eoa_all['Address'].isin(labeled[1207:])]
+        eoa_unlabeled = eoa_all[eoa_all['Address'].isin(unlabeled)]
+        eoa = drop_inactive(pd.concat([eoa_phish, eoa_normal], axis=0))
+        eoa = pd.concat([eoa, eoa_unlabeled], axis=0)
+        eoa_x = torch.tensor(eoa.iloc[:, 1:].values).to(torch.float)
 
-        EOA_y = torch.tensor([1] * 1206 + [0] * 1557)
-        m = np.array(list(range(0, 1206 + 1557)))
-        train_index, test_index = train_test_split(m, test_size=0.2, random_state=args.seed, stratify=EOA_y)
-        train_index, val_index = train_test_split(train_index, test_size=0.25, random_state=args.seed,
-                                                  stratify=EOA_y[train_index])
+        maps = {
+            'CA': {name: i for i, name in enumerate(ca['Address'])},
+            'EOA': {name: i for i, name in enumerate(eoa['Address'])},
+        }
+        edge_index, edge_attr = load_edges(path, maps)
 
-        data = HeteroData()
-        EOA_y = F.pad(EOA_y, pad=(0, EOA_x.shape[0] - EOA_y.shape[0]), mode='constant', value=2)
-        data['EOA'].x = EOA_x
-        data['EOA'].y = EOA_y
-        data['CA'].x = CA_x
-        data['CA', 'call', 'CA'].edge_index = ca_call_ca
-        data['EOA', 'call', 'CA'].edge_index = eoa_call_ca
-        data['EOA', 'trans', 'CA'].edge_index = eoa_trans_ca
-        data['CA', 'trans', 'CA'].edge_index = ca_trans_ca
-        data['CA', 'trans', 'EOA'].edge_index = ca_trans_eoa
-        data['EOA', 'trans', 'EOA'].edge_index = eoa_trans_eoa
+        y = torch.tensor([1] * 1206 + [0] * 1557)
+        splits = stratified_split(1206 + 1557, y, self.split_seed)
+        data = build_graph({'CA': ca_x, 'EOA': eoa_x}, edge_index, edge_attr, 'EOA', y, splits)
+        self.save_graph(data)
 
-        data['CA', 'call', 'CA'].edge_attr = ca_call_ca_attr
-        data['EOA', 'call', 'CA'].edge_attr = eoa_call_ca_attr
-        data['EOA', 'trans', 'CA'].edge_attr = eoa_trans_ca_attr
-        data['CA', 'trans', 'CA'].edge_attr = ca_trans_ca_attr
-        data['CA', 'trans', 'EOA'].edge_attr = ca_trans_eoa_attr
-        data['EOA', 'trans', 'EOA'].edge_attr = eoa_trans_eoa_attr
 
-        train_mask = self.index_to_mask(train_index, size=data['EOA'].x.size(0))
-        val_mask = self.index_to_mask(val_index, size=data['EOA'].x.size(0))
-        test_mask = self.index_to_mask(test_index, size=data['EOA'].x.size(0))
-
-        data["EOA"].train_mask = train_mask
-        data["EOA"].val_mask = val_mask
-        data["EOA"].test_mask = test_mask
-        if self.pre_transform is not None:
-            data = self.pre_transform(data)
-
-        torch.save(self.collate([data]), self.processed_paths[0])
-
-    def __repr__(self) -> str:
-        return f'{self.__class__.__name__}()'
+def load_task_graph(task, split_seed=14):
+    cls = {'Ponzi': Ponzi, 'Phish': Phish}[task]
+    return cls(osp.join(BASE_DIR, 'data', task), split_seed=split_seed)[0]

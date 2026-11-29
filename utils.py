@@ -1,69 +1,48 @@
 import argparse
 import os
 import random
-from typing import Optional
-import torch
+
 import numpy as np
-from torch import Tensor
+import torch
+
+VARIANT_NAMES = [
+    'full', 'no_icvae', 'no_slog', 'no_triplet', 'no_cpa', 'cpa_fixed_gate', 'no_tcg',
+    'mean_fusion', 'concat_fusion', 'matched_fusion', 'gen_only', 'raw_only',
+]
 
 
 def get_parser():
-    parser = argparse.ArgumentParser(description='Description: Script to run our pretrain_model.')
-    # pretrain
-    parser.add_argument("--latent_size", type=int, default=10)
-    parser.add_argument("--conditional", action='store_true', default=True)
-    parser.add_argument('--pretrain_epochs', type=int, default=10, help='Number of epochs to train.')
-    # main
-    parser.add_argument("--concat", type=int, default=3)
-    parser.add_argument("--patience", type=int, default=50)
-    parser.add_argument('--runs', type=int, default=5, help='The number of experiments.')
-    parser.add_argument('--dataset', default='Ponzi', help='Dataset string.')
-    parser.add_argument('--seed', type=int, default=12, help='Random seed.')
-    parser.add_argument('--epochs', type=int, default=1000, help='Number of epochs to train.')
-    parser.add_argument('--lr', type=float, default=0.001, help='Initial learning rate.')
-    parser.add_argument('--weight_decay', type=float, default=5e-4, help='Weight decay (L2 loss on parameters).')
-    parser.add_argument('--hidden', type=int, default=128, help='Number of hidden units.')
-    parser.add_argument('--gpu', type=str, help='gpu id', default='0')
-    parser.add_argument('--model', type=str, help='atten', default='easy_model')
-    parser.add_argument('--loss_train', type=float, help='parameters of loss_train', default=0.1)
-    parser.add_argument('--loss', type=str, default='CE')
-    parser.add_argument('--batch_size', type=int, help='batch', default=512)
-
+    parser = argparse.ArgumentParser(description='UnifiedHMSL: multi-task heterogeneous GNN for Ethereum Ponzi and phishing detection')
+    parser.add_argument('--mode', choices=['multi', 'single'], default='multi')
+    parser.add_argument('--task', choices=['Ponzi', 'Phish'], default='Ponzi')
+    parser.add_argument('--variant', choices=VARIANT_NAMES, default='full')
+    parser.add_argument('--seeds', type=int, nargs='+', default=[14, 21, 42, 77, 100, 7, 11, 33, 55, 88])
+    parser.add_argument('--split_seed', type=int, default=14)
+    parser.add_argument('--hidden', type=int, default=128)
+    parser.add_argument('--K', type=int, default=3)
+    parser.add_argument('--lam', type=float, default=0.1)
+    parser.add_argument('--margin', type=float, default=0.3)
+    parser.add_argument('--dropout', type=float, default=0.3)
+    parser.add_argument('--tcg_hidden', type=int, default=64)
+    parser.add_argument('--fusion_hidden', type=int, default=260)
+    parser.add_argument('--lr', type=float, default=0.001)
+    parser.add_argument('--weight_decay', type=float, default=5e-4)
+    parser.add_argument('--batch_size', type=int, default=64)
+    parser.add_argument('--num_neighbors', type=int, default=100)
+    parser.add_argument('--epochs', type=int, default=100)
+    parser.add_argument('--patience', type=int, default=20)
+    parser.add_argument('--latent_size', type=int, default=50)
+    parser.add_argument('--pretrain_epochs', type=int, default=3)
+    parser.add_argument('--pretrain_lr', type=float, default=0.01)
+    parser.add_argument('--pretrain_batch_size', type=int, default=512)
+    parser.add_argument('--pretrain_seed', type=int, default=14)
+    parser.add_argument('--icvae_dir', type=str, default='pretrain_model')
+    parser.add_argument('--out_dir', type=str, default='result')
+    parser.add_argument('--save_preds', action='store_true')
+    parser.add_argument('--dump_gates', action='store_true')
+    parser.add_argument('--save_ckpt', action='store_true')
+    parser.add_argument('--gpu', type=str, default='0')
     return parser.parse_args()
-
-
-def one_hot(
-        index: Tensor,
-        num_classes: Optional[int] = None,
-        dtype: Optional[torch.dtype] = None,
-) -> Tensor:
-    r"""Taskes a one-dimensional :obj:`index` tensor and returns a one-hot
-    encoded representation of it with shape :obj:`[*, num_classes]` that has
-    zeros everywhere except where the index of last dimension matches the
-    corresponding value of the input tensor, in which case it will be :obj:`1`.
-
-    .. note::
-        This is a more memory-efficient version of
-        :meth:`torch.nn.functional.one_hot` as you can customize the output
-        :obj:`dtype`.
-
-    Args:
-        index (torch.Tensor): The one-dimensional input tensor.
-        num_classes (int, optional): The total number of classes. If set to
-            :obj:`None`, the number of classes will be inferred as one greater
-            than the largest class value in the input tensor.
-            (default: :obj:`None`)
-        dtype (torch.dtype, optional): The :obj:`dtype` of the output tensor.
-    """
-    if index.dim() != 1:
-        raise ValueError("'index' tensor needs to be one-dimensional")
-
-    if num_classes is None:
-        num_classes = int(index.max()) + 1
-
-    out = torch.zeros((index.size(0), num_classes), dtype=dtype,
-                      device=index.device)
-    return out.scatter_(1, index.unsqueeze(1), 1)
 
 
 def seed_everything(seed):
@@ -71,29 +50,49 @@ def seed_everything(seed):
     os.environ['PYTHONHASHSEED'] = str(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
-    torch.cuda.manual_seed_all(seed)
+
+
+def get_device(gpu):
+    return torch.device(f'cuda:{gpu}' if torch.cuda.is_available() else 'cpu')
 
 
 def mkdir(path):
-    """
-    :param path:
-    :return:
-    """
-    path = path.strip()
-    path = path.rstrip("\\")
-    isExists = os.path.exists(path)
-    if not isExists:
-        os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
     return path
 
 
-def feature_tensor_normalize(feature):
-    feature = torch.tensor(feature, dtype=torch.float32)
-    rowsum = torch.div(1.0, torch.sum(feature, dim=1))
-    rowsum[torch.isinf(rowsum)] = 0.
-    feature.mul_(rowsum.unsqueeze(1))
+def slog(x):
+    return torch.sign(x) * torch.log1p(torch.abs(x))
 
-    return feature
+
+def l1_normalize(x):
+    s = x.abs().sum(dim=-1, keepdim=True)
+    return x / s.masked_fill(s == 0, 1.0)
+
+
+def metrics_from_counts(tp, fp, fn, tn):
+    prec = tp / (tp + fp) if tp + fp else 0.0
+    rec = tp / (tp + fn) if tp + fn else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if prec + rec else 0.0
+    prec_n = tn / (tn + fn) if tn + fn else 0.0
+    rec_n = tn / (tn + fp) if tn + fp else 0.0
+    f1_n = 2 * prec_n * rec_n / (prec_n + rec_n) if prec_n + rec_n else 0.0
+    return {'Prec': 100 * prec, 'Rec': 100 * rec, 'F1': 100 * f1, 'Macro': 100 * (f1 + f1_n) / 2}
+
+
+def confusion_counts(y_true, y_pred):
+    y_true = np.asarray(y_true)
+    y_pred = np.asarray(y_pred)
+    tp = int(np.sum((y_true == 1) & (y_pred == 1)))
+    fp = int(np.sum((y_true == 0) & (y_pred == 1)))
+    fn = int(np.sum((y_true == 1) & (y_pred == 0)))
+    tn = int(np.sum((y_true == 0) & (y_pred == 0)))
+    return tp, fp, fn, tn
+
+
+def mean_std(values):
+    a = np.asarray(values, dtype=float)
+    return float(a.mean()), float(a.std(ddof=1)) if a.size > 1 else 0.0

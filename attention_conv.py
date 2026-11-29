@@ -1,103 +1,44 @@
-from typing import Dict, List, Optional, Union
+from typing import Dict
+
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
 from torch import Tensor
-from torch_geometric.nn.conv import MessagePassing
-from torch_geometric.nn.dense import Linear
-from torch_geometric.nn.inits import reset, ones
-from torch_geometric.typing import EdgeType, Metadata, NodeType, SparseTensor
 from torch.nn import Parameter
-
-def group(xs: List[Tensor], aggr: Optional[str]) -> Optional[Tensor]:
-    if len(xs) == 0:
-        return None
-    elif aggr is None:
-        return torch.stack(xs, dim=1)
-    elif len(xs) == 1:
-        return xs[0]
-    elif aggr == "cat":
-        return torch.cat(xs, dim=-1)
-    else:
-        out = torch.stack(xs, dim=0)
-        out = getattr(torch, aggr)(out, dim=0)
-        out = out[0] if isinstance(out, tuple) else out
-        return out
+from torch_geometric.nn.conv import MessagePassing
+from torch_geometric.typing import EdgeType, Metadata, NodeType
 
 
-class my_conv(MessagePassing):
-    def __init__(
-            self,
-            in_channels: Union[int, Dict[str, int]],
-            out_channels: int,
-            metadata: Metadata,
-            group: str = "sum",
-            **kwargs,
-    ):
-        super().__init__(aggr='add', node_dim=0, **kwargs)
-
-        if not isinstance(in_channels, dict):
-            in_channels = {node_type: in_channels for node_type in metadata[0]}
-
-        self.in_channels = in_channels
+class TypeAwareConv(MessagePassing):
+    def __init__(self, in_channels: int, out_channels: int, metadata: Metadata):
+        super().__init__(aggr='add', node_dim=0)
         self.out_channels = out_channels
-        self.group = group
+        self.v_lin = nn.ModuleDict()
+        self.a_lin = nn.ModuleDict()
+        self.skip = nn.ParameterDict()
+        for node_type in metadata[0]:
+            self.v_lin[node_type] = nn.Linear(in_channels, out_channels)
+            self.a_lin[node_type] = nn.Linear(in_channels + out_channels, out_channels)
+            self.skip[node_type] = Parameter(torch.ones(1))
 
-        self.v_lin = torch.nn.ModuleDict()
-        self.a_lin = torch.nn.ModuleDict()
-        self.skip = torch.nn.ParameterDict()
-        for node_type, in_channels in self.in_channels.items():
-            self.v_lin[node_type] = Linear(in_channels, out_channels)
-            self.a_lin[node_type] = Linear(in_channels + out_channels, out_channels)
-            self.skip[node_type] = Parameter(torch.Tensor(1))
-
-
-    def reset_parameters(self):
-        reset(self.v_lin)
-        reset(self.a_lin)
-        ones(self.skip)
-
-    def forward(
-            self,
-            x_dict: Dict[NodeType, Tensor],
-            edge_index_dict: Union[Dict[EdgeType, Tensor],
-            Dict[EdgeType, SparseTensor]]  # Support both.
-    ) -> Dict[NodeType, Optional[Tensor]]:
-        D = self.out_channels
-
-        v_dict, out_dict = {}, {}
-
-        # Iterate over node-types:
-        for node_type, x in x_dict.items():
-            v_dict[node_type] = self.v_lin[node_type](x).view(-1, D)
-            out_dict[node_type] = []
-
-        # Iterate over edge-types:
-        for edge_type, edge_index in edge_index_dict.items():
-            src_type, _, dst_type = edge_type
-            edge_type = '__'.join(edge_type)
-
-            v_src = v_dict[src_type]
-            v_dst = v_dict[dst_type]
-
-            # propagate_type: (k: Tensor, q: Tensor, v: Tensor, rel: Tensor)
-            out = self.propagate(edge_index, v=(v_src, v_dst), size=None)
-            out_dict[dst_type].append(out)
-
-        # Iterate over node-types:
-        for node_type, outs in out_dict.items():
-            out = group(outs, self.group)
-            out = torch.cat([out, x_dict[node_type]], dim=1)
-            out = self.a_lin[node_type](F.tanh(out))
-            out_dict[node_type] = out
-
+    def forward(self, x_dict: Dict[NodeType, Tensor], edge_index_dict: Dict[EdgeType, Tensor]) -> Dict[NodeType, Tensor]:
+        v_dict = {nt: self.v_lin[nt](x) for nt, x in x_dict.items()}
+        messages = {nt: [] for nt in x_dict}
+        for (src, _, dst), edge_index in edge_index_dict.items():
+            if src not in v_dict or dst not in v_dict:
+                continue
+            size = (v_dict[src].size(0), v_dict[dst].size(0))
+            messages[dst].append(self.propagate(edge_index, x=(v_dict[src], v_dict[dst]), size=size))
+        out_dict = {}
+        for nt, x in x_dict.items():
+            if messages[nt]:
+                m = torch.stack(messages[nt], dim=0).sum(dim=0)
+            else:
+                m = torch.zeros(x.size(0), self.out_channels, device=x.device, dtype=x.dtype)
+            out_dict[nt] = self.a_lin[nt](torch.tanh(torch.cat([x, m], dim=-1)))
         return out_dict
 
-    def message(self, v_j: Tensor, index: Tensor, ptr: Optional[Tensor],
-                size_i: Optional[int]) -> Tensor:
-        out = v_j
-        return out.view(-1, self.out_channels)
-
+    def message(self, x_j: Tensor) -> Tensor:
+        return x_j
 
     def __repr__(self) -> str:
-        return (f'{self.__class__.__name__}(-1, {self.out_channels}')
-
+        return f'{self.__class__.__name__}({self.out_channels})'

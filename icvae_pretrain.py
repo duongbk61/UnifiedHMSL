@@ -1,106 +1,73 @@
-import gc
 import os.path as osp
-import sys
-import warnings
-import numpy as np
+import time
+
 import torch
-import torch.optim as optim
-from torch.utils.data import TensorDataset, DataLoader, RandomSampler
-from tqdm import trange
-from dataset import Ponzi, Phish
-from icvae import ICVAE
-from utils import get_parser, one_hot, mkdir
+from tqdm import tqdm
 
-warnings.filterwarnings("ignore")
-exc_path = sys.path[0]
+from dataset import load_task_graph
+from icvae import build_icvae, icvae_loss
+from utils import get_device, get_parser, mkdir, seed_everything
+
+BASE_DIR = osp.dirname(osp.realpath(__file__))
 
 
-def loss_fn(recon_x, x, mean, log_var):
-    x = torch.nn.functional.sigmoid(x)
-    BCE = torch.nn.functional.binary_cross_entropy(recon_x, x, reduction='mean')
-    KLD = -0.5 * torch.sum(1 + log_var - mean.pow(2) - log_var.exp())
-    return (BCE + KLD) / x.size(0)
+def edge_tensors(data):
+    offsets, start = {}, 0
+    for nt in data.node_types:
+        offsets[nt] = start
+        start += data[nt].num_nodes
+    x_all = torch.cat([data[nt].x for nt in data.node_types], dim=0)
+    src, dst, rel = [], [], []
+    for i, edge_type in enumerate(data.edge_types):
+        edge_index = data[edge_type].edge_index
+        src.append((edge_index[0] + offsets[edge_type[0]]).to(torch.int32))
+        dst.append((edge_index[1] + offsets[edge_type[2]]).to(torch.int32))
+        rel.append(torch.full((edge_index.size(1),), i, dtype=torch.uint8))
+    return x_all, torch.cat(src), torch.cat(dst), torch.cat(rel)
 
 
-def generated_generator_sixedges(args, data, device):
-    x_list, c_list, category_list = [], [], []
-    e_type_index = {}
-    for index, e in enumerate(data.edge_types):
-        e_type_index[e] = index
-    for i in trange(len(data.edge_types)):
-        head_node_type = data.edge_types[i][0]
-        tail_node_type = data.edge_types[i][-1]
-        head_node_index = data.edge_stores[i]['edge_index'][0]
-        tail_node_index = data.edge_stores[i]['edge_index'][-1]
-        c_list.append(data[head_node_type].x[head_node_index])
-        x_list.append(data[tail_node_type].x[tail_node_index])
-        edge_onehot = one_hot(torch.LongTensor([e_type_index[data.edge_types[i]]]), len(e_type_index),
-                              dtype=float).repeat(
-            len(head_node_index), 1)
-        category_list.append(edge_onehot)
-    features_x = np.vstack(x_list)
-    features_c = np.vstack(c_list)
-    features_e_type = np.vstack(category_list)
-    del x_list
-    del c_list
-    del category_list
-    gc.collect()
-    features_x = torch.tensor(features_x, dtype=torch.float32)
-    features_c = torch.tensor(features_c, dtype=torch.float32)
-    features_e_type = torch.tensor(features_e_type, dtype=torch.float32)
-    cvae_dataset = TensorDataset(features_x, features_c, features_e_type)
-    cvae_dataset_sampler = RandomSampler(cvae_dataset)
-    cvae_dataset_dataloader = DataLoader(cvae_dataset, sampler=cvae_dataset_sampler, batch_size=args.batch_size)
-
-    # Pretrain
-    cvae = ICVAE(encoder_layer_sizes=[data[target_node].x.shape[1], 64],
-                 latent_size=50,
-                 decoder_layer_sizes=[64, data[target_node].x.shape[1]],
-                 edge_type_size=data.edge_types,
-                 conditional_size=data[target_node].x.shape[1])
-    cvae_optimizer = optim.Adam(cvae.parameters(), lr=0.01)
-    cvae.to(device)
-
-    for _ in trange(args.pretrain_epochs, desc='Run CVAE Train'):
-        for _, (x, c, e) in enumerate(cvae_dataset_dataloader):
-            cvae.train()
-            x, c, e = x.to(device), c.to(device), e.to(device)
-            recon_x, mean, log_var, _ = cvae(x, c, e)
-            cvae_loss = loss_fn(recon_x, x, mean, log_var)
-            cvae_optimizer.zero_grad()
-            cvae_loss.backward()
-            cvae_optimizer.step()
-    return cvae
+def pretrain(args, data, device):
+    x_all, src, dst, rel = edge_tensors(data)
+    x_all = x_all.to(device)
+    eye = torch.eye(len(data.edge_types), device=device)
+    in_dim = x_all.size(1)
+    model = build_icvae(in_dim, data.edge_types, args.latent_size).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.pretrain_lr)
+    num_edges = src.numel()
+    model.train()
+    for epoch in range(args.pretrain_epochs):
+        perm = torch.randperm(num_edges)
+        total = total_bce = total_kld = 0.0
+        steps = 0
+        for start in tqdm(range(0, num_edges, args.pretrain_batch_size), desc=f'ICVAE epoch {epoch + 1}'):
+            idx = perm[start:start + args.pretrain_batch_size]
+            u = src[idx].long().to(device)
+            v = dst[idx].long().to(device)
+            r = rel[idx].long().to(device)
+            x, c, e = x_all[v], x_all[u], eye[r]
+            recon_x, mean, log_var, _ = model(x, c, e)
+            loss, bce, kld = icvae_loss(recon_x, x, mean, log_var)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total += float(loss)
+            total_bce += float(bce)
+            total_kld += float(kld)
+            steps += 1
+        print(f'epoch {epoch + 1}: loss {total / steps:.4f}  bce {total_bce / steps:.4f}  kl {total_kld / steps:.4f}')
+    return model
 
 
 if __name__ == '__main__':
     args = get_parser()
-    device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
-    predict_fn = lambda output: output.max(1, keepdim=True)[1].detach().cpu()
-    if 'Ponzi' in args.dataset:
-        path = osp.join(osp.dirname(osp.realpath(__file__)),
-                        f'./data/Ponzi')
-
-        dataset = Ponzi(path)
-        data = dataset[0]
-        print(data)
-        target_node = 'CA'
-    elif 'Phish' in args.dataset:
-        path = osp.join(osp.dirname(osp.realpath(__file__)),
-                        f'./data/Phish')
-        dataset = Phish(path)
-        data = dataset[0]
-        print(data)
-        target_node = 'EOA'
-    e_type_index = {}
-    for index, e in enumerate(data.edge_types):
-        e_type_index[e] = index
-
-    _ = generated_generator_sixedges(args, data, device)
-    if 'Ponzi' in args.dataset:
-        torch.save(_, mkdir(
-            f"./pretrain_model/") + f'icvae_Ponzi.pkl')
-
-    elif 'Phish' in args.dataset:
-        torch.save(_, mkdir(
-            f"./pretrain_model/") + f'icvae_Phish.pkl')
+    device = get_device(args.gpu)
+    tasks = ['Ponzi', 'Phish'] if args.mode == 'multi' else [args.task]
+    out_dir = mkdir(osp.join(BASE_DIR, args.icvae_dir))
+    for task in tasks:
+        seed_everything(args.pretrain_seed)
+        data = load_task_graph(task, args.split_seed)
+        print(task, data)
+        t0 = time.perf_counter()
+        model = pretrain(args, data, device)
+        print(f'{task}: pre-training time {(time.perf_counter() - t0) / 60:.1f} min')
+        torch.save(model.state_dict(), osp.join(out_dir, f'icvae_{task}.pkl'))
