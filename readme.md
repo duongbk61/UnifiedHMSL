@@ -52,7 +52,7 @@ python run.py --mode single --task Phish --variant full
 | Epochs / early stopping | at most 100; stop when validation Macro-F1 has not improved for more than 20 epochs (stop epoch = best epoch + 21) |
 | λ / triplet margin | 0.1 / 0.3 |
 | Latent draws K | 3 |
-| Dropout | 0.3, only in CPA and TCG |
+| Dropout | 0.3, only in CPA, TCG and the MLP fusion control |
 
 ### Ablation and fusion controls (`--variant`)
 
@@ -67,7 +67,7 @@ python run.py --mode single --task Phish --variant full
 | `no_tcg` | CPA kept, fixed fusion 0.5 h′g + 0.5 h′c | 536,072 |
 | `mean_fusion` | no CPA/TCG, 0.5 (hg + hc) (MT-HGNN) | 337,928 |
 | `concat_fusion` | no CPA/TCG, W [hg; hc] | 403,720 |
-| `matched_fusion` | no CPA/TCG, MLP 256 → 260 → 128 with tanh, no dropout, on [hg; hc] | 538,384 |
+| `matched_fusion` | no CPA/TCG, MLP 256 → 260 → 128 with tanh and dropout 0.3, on [hg; hc] | 538,384 |
 | `gen_only` | generative path only | 334,088 |
 | `raw_only` | raw-feature path only, no views and no triplet | 201,992 |
 

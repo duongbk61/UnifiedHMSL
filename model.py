@@ -86,7 +86,7 @@ class UnifiedHMSL(nn.Module):
                 self.fuse_lin = nn.ModuleDict({nt: nn.Linear(2 * d, d) for nt in self.node_types})
             elif cfg['fuse'] == 'mlp':
                 self.fuse_lin = nn.ModuleDict({nt: nn.Sequential(nn.Linear(2 * d, fusion_hidden), nn.Tanh(),
-                                                                 nn.Linear(fusion_hidden, d))
+                                                                 nn.Dropout(dropout), nn.Linear(fusion_hidden, d))
                                                for nt in self.node_types})
 
         self.conv1 = TypeAwareConv(d, d, metadata)
